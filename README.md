@@ -165,7 +165,7 @@ Start the FastAPI backend:
 
 | Service | URL |
 |---|---|
-| Frontend | http://localhost:5173 |
+| Frontend | http://localhost:5174|
 | Backend | http://127.0.0.1:8000 |
 | API Documentation | http://127.0.0.1:8000/docs |
 
