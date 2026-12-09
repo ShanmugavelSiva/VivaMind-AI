@@ -42,13 +42,20 @@ import sqlite3
 
 
 def get_db():
-    connection = sqlite3.connect("vivamind.db")
+    connection = sqlite3.connect(
+        "vivamind.db",
+        timeout=30
+    )
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 30000")
     return connection
 
 
 def init_viva_db():
     connection = get_db()
+    # WAL allows readers and a writer to work concurrently more reliably.
+    # SQLite keeps this journal mode for the database after initialization.
+    connection.execute("PRAGMA journal_mode = WAL")
 
     connection.execute("""
         CREATE TABLE IF NOT EXISTS viva_sessions (

@@ -21,3 +21,6 @@ backend/uploads/
 
 # System files
 .DS_Store
+
+backend/*.db-shm
+backend/*.db-wal
