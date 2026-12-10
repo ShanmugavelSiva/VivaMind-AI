@@ -1,6 +1,6 @@
 
-import { useEffect, useState } from 'react'
-import { ArrowLeft, ArrowRight, Flag, SkipForward } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { ArrowLeft, ArrowRight, Flag, Mic, SkipForward, Square } from 'lucide-react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Button, ErrorState, LoadingState, PageTitle } from '../components/ui'
 import {
@@ -28,6 +28,86 @@ export default function VivaSimulator() {
   const [processing, setProcessing] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [isListening, setIsListening] = useState(false)
+  const [speechError, setSpeechError] = useState('')
+  const recognitionRef = useRef(null)
+
+  const stopRecording = () => {
+    recognitionRef.current?.stop()
+  }
+
+  const startRecording = () => {
+    const SpeechRecognition =
+      typeof window !== 'undefined' &&
+      (window.SpeechRecognition || window.webkitSpeechRecognition)
+
+    if (!SpeechRecognition) {
+      setSpeechError('Voice input is not supported in this browser. You can type your answer instead.')
+      return
+    }
+
+    setSpeechError('')
+    try {
+      const recognition = new SpeechRecognition()
+      const startingAnswer = answer.trim()
+        ? `${answer.trim()} `
+        : ''
+      recognition.lang = navigator.language || 'en-US'
+      recognition.continuous = true
+      recognition.interimResults = true
+      recognition.onstart = () => setIsListening(true)
+      recognition.onresult = (event) => {
+        let finalTranscript = ''
+        let interimTranscript = ''
+
+        for (let index = 0; index < event.results.length; index += 1) {
+          const result = event.results[index]
+          if (result.isFinal) {
+            finalTranscript += result[0].transcript
+          } else {
+            interimTranscript += result[0].transcript
+          }
+        }
+
+        setAnswer(`${startingAnswer}${finalTranscript}${interimTranscript}`)
+      }
+      recognition.onerror = (event) => {
+        const messages = {
+          'not-allowed': 'Microphone access was denied. Allow microphone access in your browser settings and try again.',
+          'service-not-allowed': 'Microphone access is blocked. Allow it in your browser settings and try again.',
+          'audio-capture': 'No microphone was found. Connect a microphone or type your answer instead.',
+          'no-speech': 'No speech was detected. Try again or type your answer.',
+        }
+        setSpeechError(messages[event.error] || 'Voice input stopped unexpectedly. You can try again or type your answer.')
+        setIsListening(false)
+      }
+      recognition.onend = () => {
+        setIsListening(false)
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null
+        }
+      }
+
+      recognitionRef.current = recognition
+      recognition.start()
+    } catch {
+      recognitionRef.current = null
+      setIsListening(false)
+      setSpeechError('Unable to start voice input. Check your microphone permissions and try again.')
+    }
+  }
+
+  useEffect(() => () => {
+    const recognition = recognitionRef.current
+    if (recognition) {
+      recognition.onstart = null
+      recognition.onresult = null
+      recognition.onerror = null
+      recognition.onend = null
+      recognition.abort()
+      recognitionRef.current = null
+    }
+  }, [])
 
   // Always fetch the latest question from the backend.
   useEffect(() => {
@@ -100,6 +180,7 @@ export default function VivaSimulator() {
   const endSession = async () => {
     if (processing) return
 
+    stopRecording()
     setProcessing(true)
     setError('')
 
@@ -124,6 +205,7 @@ export default function VivaSimulator() {
 
     if (kind === 'submit' && !answer.trim()) return
 
+    stopRecording()
     setProcessing(true)
     setError('')
 
@@ -363,6 +445,33 @@ export default function VivaSimulator() {
             rows={7}
             disabled={processing}
           />
+
+          <div className="answer-recording">
+            <div className="recording-actions">
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={processing || isListening}
+                onClick={startRecording}
+                icon={Mic}
+              >
+                Start recording
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={!isListening}
+                onClick={stopRecording}
+                icon={Square}
+              >
+                Stop recording
+              </Button>
+            </div>
+            <span className={isListening ? 'recording-status is-listening' : 'recording-status'} role="status" aria-live="polite">
+              {isListening ? <><i /> Listening… Speak your answer.</> : 'Your answer can be edited before submitting.'}
+            </span>
+            {speechError && <span className="recording-error" role="alert">{speechError}</span>}
+          </div>
 
           <div className="answer-footer">
             <span>

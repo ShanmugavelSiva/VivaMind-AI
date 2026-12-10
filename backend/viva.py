@@ -1,5 +1,7 @@
 import json
+import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List
@@ -38,9 +40,6 @@ client = genai.Client(
 # Database
 # ==================================================
 
-import sqlite3
-
-
 def get_db():
     connection = sqlite3.connect(
         "vivamind.db",
@@ -51,45 +50,70 @@ def get_db():
     return connection
 
 
+@contextmanager
+def viva_write_transaction():
+    """Open a short, explicit write transaction and always close it."""
+    connection = get_db()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        yield connection
+        connection.commit()
+    except Exception:
+        try:
+            connection.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
 def init_viva_db():
     connection = get_db()
-    # WAL allows readers and a writer to work concurrently more reliably.
-    # SQLite keeps this journal mode for the database after initialization.
-    connection.execute("PRAGMA journal_mode = WAL")
+    try:
+        # WAL is persistent for this database and is configured once at startup.
+        connection.execute("PRAGMA journal_mode = WAL")
 
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS viva_sessions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id TEXT NOT NULL,
-            difficulty TEXT NOT NULL,
-            question_count INTEGER NOT NULL,
-            interview_style TEXT NOT NULL,
-            question_number INTEGER NOT NULL DEFAULT 1,
-            current_question TEXT,
-            current_topic TEXT,
-            current_difficulty TEXT,
-            completed INTEGER NOT NULL DEFAULT 0,
-            started_at TEXT NOT NULL,
-            ended_at TEXT,
-            result_json TEXT
-        )
-    """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS viva_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                difficulty TEXT NOT NULL,
+                question_count INTEGER NOT NULL,
+                interview_style TEXT NOT NULL,
+                question_number INTEGER NOT NULL DEFAULT 1,
+                current_question TEXT,
+                current_topic TEXT,
+                current_difficulty TEXT,
+                completed INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                result_json TEXT
+            )
+        """)
 
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS viva_answers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id INTEGER NOT NULL,
-            question_number INTEGER NOT NULL,
-            question TEXT NOT NULL,
-            answer TEXT,
-            skipped INTEGER NOT NULL DEFAULT 0,
-            feedback_json TEXT,
-            created_at TEXT NOT NULL
-        )
-    """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS viva_answers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                question_number INTEGER NOT NULL,
+                question TEXT NOT NULL,
+                answer TEXT,
+                skipped INTEGER NOT NULL DEFAULT 0,
+                feedback_json TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
 
-    connection.commit()
-    connection.close()
+        connection.commit()
+    except Exception:
+        try:
+            connection.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        connection.close()
 
 
 # ==================================================
@@ -690,17 +714,17 @@ def submit_viva_answer(
         )
 
     connection = get_db()
-
-    session = connection.execute(
-        """
-        SELECT *
-        FROM viva_sessions
-        WHERE id = ?
-        """,
-        (session_id,),
-    ).fetchone()
-
-    connection.close()
+    try:
+        session = connection.execute(
+            """
+            SELECT *
+            FROM viva_sessions
+            WHERE id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+    finally:
+        connection.close()
 
     if not session:
         raise HTTPException(
@@ -740,102 +764,151 @@ def submit_viva_answer(
             ),
         ) from error
 
-    # Final question?
-    is_final = (
-        session["question_number"]
-        >= session["question_count"]
-    )
-
     should_complete = (
         evaluation.is_complete
-        or is_final
+        or session["question_number"] >= session["question_count"]
     )
-
     feedback_dict = evaluation.model_dump()
 
-    connection = get_db()
+    # Generate the next question before opening the write transaction.
+    if not should_complete:
+        next_question = evaluation.next_question
+        if not next_question:
+            try:
+                generated = generate_question(
+                    project_context=project_context,
+                    difficulty=evaluation.next_difficulty
+                    or session["difficulty"],
+                    interview_style=session["interview_style"],
+                    question_number=session["question_number"] + 1,
+                )
+                next_question = generated.question
+                next_topic = generated.topic
+                next_difficulty = generated.difficulty
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "Unable to prepare the next viva question. "
+                        "Please try again shortly."
+                    ),
+                ) from error
+        else:
+            next_topic = (
+                evaluation.next_topic or session["current_topic"]
+            )
+            next_difficulty = (
+                evaluation.next_difficulty
+                or session["current_difficulty"]
+            )
+        new_question_number = session["question_number"] + 1
 
-    connection.execute(
-        """
-        INSERT INTO viva_answers (
-            session_id,
-            question_number,
-            question,
-            answer,
-            skipped,
-            feedback_json,
-            created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            session_id,
-            session["question_number"],
-            current_question,
-            answer,
-            0,
-            json.dumps(
-                feedback_dict,
-                ensure_ascii=False,
-            ),
-            now_iso(),
-        ),
-    )
-
-    if should_complete:
+    # Serialize concurrent submissions: only the request for the current
+    # question may insert an answer and advance/complete the session.
+    with viva_write_transaction() as connection:
+        current = connection.execute(
+            "SELECT * FROM viva_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if not current:
+            raise HTTPException(
+                status_code=404,
+                detail="Viva session not found.",
+            )
+        if current["completed"]:
+            raise HTTPException(
+                status_code=400,
+                detail="This viva session is already completed.",
+            )
+        if (
+            current["question_number"] != session["question_number"]
+            or current["current_question"] != current_question
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This question has already been answered.",
+            )
 
         connection.execute(
             """
-            UPDATE viva_sessions
-            SET completed = 1,
-                ended_at = ?
-            WHERE id = ?
+            INSERT INTO viva_answers (
+                session_id,
+                question_number,
+                question,
+                answer,
+                skipped,
+                feedback_json,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                now_iso(),
                 session_id,
+                session["question_number"],
+                current_question,
+                answer,
+                0,
+                json.dumps(feedback_dict, ensure_ascii=False),
+                now_iso(),
             ),
         )
 
-        connection.commit()
-        connection.close()
+        if should_complete:
+            connection.execute(
+                """
+                UPDATE viva_sessions
+                SET completed = 1, ended_at = ?
+                WHERE id = ?
+                """,
+                (now_iso(), session_id),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE viva_sessions
+                SET question_number = ?,
+                    current_question = ?,
+                    current_topic = ?,
+                    current_difficulty = ?
+                WHERE id = ?
+                """,
+                (
+                    new_question_number,
+                    next_question,
+                    next_topic,
+                    next_difficulty,
+                    session_id,
+                ),
+            )
 
-        # Generate final summary
+    if should_complete:
+        # The answer transaction is committed and closed before final AI work.
         connection = get_db()
-
-        rows = connection.execute(
-            """
-            SELECT *
-            FROM viva_answers
-            WHERE session_id = ?
-            ORDER BY question_number
-            """,
-            (session_id,),
-        ).fetchall()
-
-        connection.close()
+        try:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM viva_answers
+                WHERE session_id = ?
+                ORDER BY question_number
+                """,
+                (session_id,),
+            ).fetchall()
+        finally:
+            connection.close()
 
         answer_items = []
-
         for row in rows:
-            feedback = {}
-
             try:
-                feedback = json.loads(
-                    row["feedback_json"] or "{}"
-                )
+                feedback = json.loads(row["feedback_json"] or "{}")
             except Exception:
                 feedback = {}
-
             answer_items.append({
                 "question_number": row["question_number"],
                 "question": row["question"],
                 "answer": row["answer"],
                 "skipped": bool(row["skipped"]),
-                "topic": (
-                    feedback.get("next_topic")
-                    or session["current_topic"]
-                ),
+                "topic": feedback.get("next_topic") or session["current_topic"],
                 "feedback": feedback,
             })
 
@@ -845,25 +918,18 @@ def submit_viva_answer(
             question_count=session["question_count"],
         )
 
-        connection = get_db()
-
-        connection.execute(
-            """
-            UPDATE viva_sessions
-            SET result_json = ?
-            WHERE id = ?
-            """,
-            (
-                json.dumps(
-                    final_result.model_dump(),
-                    ensure_ascii=False,
+        with viva_write_transaction() as connection:
+            connection.execute(
+                """
+                UPDATE viva_sessions
+                SET result_json = ?
+                WHERE id = ? AND result_json IS NULL
+                """,
+                (
+                    json.dumps(final_result.model_dump(), ensure_ascii=False),
+                    session_id,
                 ),
-                session_id,
-            ),
-        )
-
-        connection.commit()
-        connection.close()
+            )
 
         return {
             "session_id": session_id,
@@ -882,69 +948,7 @@ def submit_viva_answer(
             "difficulty": session["current_difficulty"],
         }
 
-    # Not final → move to next question
-    next_question = evaluation.next_question
-
-    if not next_question:
-        try:
-            generated = generate_question(
-                project_context=project_context,
-                difficulty=evaluation.next_difficulty
-                or session["difficulty"],
-                interview_style=session["interview_style"],
-                question_number=session["question_number"] + 1,
-            )
-
-            next_question = generated.question
-            next_topic = generated.topic
-            next_difficulty = generated.difficulty
-
-        except Exception:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Unable to prepare the next viva question. "
-                    "Please try again shortly."
-                ),
-            )
-
-    else:
-        next_topic = (
-            evaluation.next_topic
-            or session["current_topic"]
-        )
-
-        next_difficulty = (
-            evaluation.next_difficulty
-            or session["current_difficulty"]
-        )
-
-    new_question_number = (
-        session["question_number"] + 1
-    )
-
-    connection = get_db()
-
-    connection.execute(
-        """
-        UPDATE viva_sessions
-        SET question_number = ?,
-            current_question = ?,
-            current_topic = ?,
-            current_difficulty = ?
-        WHERE id = ?
-        """,
-        (
-            new_question_number,
-            next_question,
-            next_topic,
-            next_difficulty,
-            session_id,
-        ),
-    )
-
-    connection.commit()
-    connection.close()
+    # The answer insert and next-question update committed together.
 
     return {
         "session_id": session_id,
@@ -972,17 +976,17 @@ def submit_viva_answer(
 def skip_viva_question(session_id: int):
 
     connection = get_db()
-
-    session = connection.execute(
-        """
-        SELECT *
-        FROM viva_sessions
-        WHERE id = ?
-        """,
-        (session_id,),
-    ).fetchone()
-
-    connection.close()
+    try:
+        session = connection.execute(
+            """
+            SELECT *
+            FROM viva_sessions
+            WHERE id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+    finally:
+        connection.close()
 
     if not session:
         raise HTTPException(
@@ -996,60 +1000,106 @@ def skip_viva_question(session_id: int):
             detail="This viva session is already completed."
         )
 
-    project_context = get_project_context(
-        session["project_id"]
-    )
+    is_final = session["question_number"] >= session["question_count"]
 
-    connection = get_db()
+    if not is_final:
+        project_context = get_project_context(session["project_id"])
+        try:
+            next_question = generate_question(
+                project_context=project_context,
+                difficulty=session["difficulty"],
+                interview_style=session["interview_style"],
+                question_number=session["question_number"] + 1,
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Unable to generate the next viva question. "
+                    "Please try again shortly."
+                ),
+            ) from error
 
-    connection.execute(
-        """
-        INSERT INTO viva_answers (
-            session_id,
-            question_number,
-            question,
-            answer,
-            skipped,
-            feedback_json,
-            created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            session_id,
-            session["question_number"],
-            session["current_question"],
-            "",
-            1,
-            "{}",
-            now_iso(),
-        ),
-    )
+        new_question_number = session["question_number"] + 1
 
-    connection.commit()
-    connection.close()
-
-    # If skipped final question → complete
-    if session["question_number"] >= session["question_count"]:
-
-        connection = get_db()
+    # Keep the skipped-answer insert and session advance/completion atomic.
+    with viva_write_transaction() as connection:
+        current = connection.execute(
+            "SELECT * FROM viva_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if not current:
+            raise HTTPException(
+                status_code=404,
+                detail="Viva session not found.",
+            )
+        if current["completed"]:
+            raise HTTPException(
+                status_code=400,
+                detail="This viva session is already completed.",
+            )
+        if (
+            current["question_number"] != session["question_number"]
+            or current["current_question"] != session["current_question"]
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This question has already been answered or skipped.",
+            )
 
         connection.execute(
             """
-            UPDATE viva_sessions
-            SET completed = 1,
-                ended_at = ?
-            WHERE id = ?
+            INSERT INTO viva_answers (
+                session_id,
+                question_number,
+                question,
+                answer,
+                skipped,
+                feedback_json,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                now_iso(),
                 session_id,
+                session["question_number"],
+                session["current_question"],
+                "",
+                1,
+                "{}",
+                now_iso(),
             ),
         )
 
-        connection.commit()
-        connection.close()
+        if is_final:
+            connection.execute(
+                """
+                UPDATE viva_sessions
+                SET completed = 1, ended_at = ?
+                WHERE id = ?
+                """,
+                (now_iso(), session_id),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE viva_sessions
+                SET question_number = ?,
+                    current_question = ?,
+                    current_topic = ?,
+                    current_difficulty = ?
+                WHERE id = ?
+                """,
+                (
+                    new_question_number,
+                    next_question.question,
+                    next_question.topic,
+                    next_question.difficulty,
+                    session_id,
+                ),
+            )
 
+    if is_final:
         return {
             "session_id": session_id,
             "question_number": session["question_number"],
@@ -1057,50 +1107,6 @@ def skip_viva_question(session_id: int):
             "is_complete": True,
             "next_question": "",
         }
-
-    try:
-        next_question = generate_question(
-            project_context=project_context,
-            difficulty=session["difficulty"],
-            interview_style=session["interview_style"],
-            question_number=session["question_number"] + 1,
-        )
-
-    except Exception as error:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Unable to generate the next viva question. "
-                "Please try again shortly."
-            ),
-        ) from error
-
-    new_question_number = (
-        session["question_number"] + 1
-    )
-
-    connection = get_db()
-
-    connection.execute(
-        """
-        UPDATE viva_sessions
-        SET question_number = ?,
-            current_question = ?,
-            current_topic = ?,
-            current_difficulty = ?
-        WHERE id = ?
-        """,
-        (
-            new_question_number,
-            next_question.question,
-            next_question.topic,
-            next_question.difficulty,
-            session_id,
-        ),
-    )
-
-    connection.commit()
-    connection.close()
 
     return {
         "session_id": session_id,
